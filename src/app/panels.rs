@@ -163,7 +163,7 @@ impl App {
     }
 
     pub(super) fn search_box(&mut self, ui: &mut Ui) {
-        let edit = egui::TextEdit::singleline(&mut self.query).hint_text("Search (Ctrl+F)").desired_width(150.0);
+        let edit = egui::TextEdit::singleline(&mut self.query).hint_text(format!("Search ({}+F)", sys::COMMAND_KEY)).desired_width(150.0);
         let r = ui.add(edit).on_hover_text("Lights up matching names. Use * and ? as wildcards.\nEnter steps through the largest matches.");
         if std::mem::take(&mut self.focus_search) {
             r.request_focus();

@@ -117,11 +117,11 @@ const MAC_DATA: &str = "/System/Volumes/Data";
 #[cfg(target_os = "macos")]
 pub fn is_mount(entry: &Path, parent_device: u64, entry_device: u64) -> bool {
     static DATA: std::sync::OnceLock<Option<u64>> = std::sync::OnceLock::new();
-    if parent_device == entry_device {
-        return false;
+    // Recent versions report the same device for both volumes, so this one goes by name.
+    if entry == Path::new(MAC_DATA) {
+        return true;
     }
-    let data = *DATA.get_or_init(|| device(Path::new(MAC_DATA)));
-    data != Some(entry_device) || entry == Path::new(MAC_DATA)
+    parent_device != entry_device && *DATA.get_or_init(|| device(Path::new(MAC_DATA))) != Some(entry_device)
 }
 
 /// Whether folder `entry` is another volume than the folder it is in.
