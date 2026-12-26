@@ -6,6 +6,8 @@ pub struct Rules {
     home: Option<PathBuf>,
     /// These belong to the system, with everything inside.
     system: Vec<PathBuf>,
+    /// Parts of the above that people and programs may fill and clean.
+    open: &'static [&'static str],
     /// These folders, and everything above them, may not be deleted.
     anchors: Vec<PathBuf>,
     /// Keys and passwords.
@@ -24,7 +26,6 @@ const LINUX_SYSTEM: &[&str] = &[
 const MAC_SYSTEM: &[&str] = &[
     "/.vol", "/bin", "/cores", "/dev", "/etc", "/private", "/sbin", "/system", "/tmp", "/usr", "/var",
 ];
-/// Parts of the above that people and programs may fill and clean.
 const OPEN: &[&str] = &[
     "/private/tmp", "/private/var/folders", "/private/var/tmp", "/tmp", "/usr/local", "/var/cache", "/var/crash",
     "/var/log", "/var/tmp",
@@ -44,6 +45,8 @@ impl Rules {
     pub fn for_test(system: Option<PathBuf>, home: Option<PathBuf>) -> Self {
         let mut rules = Self::new(cfg!(target_os = "macos"), home, vec![]);
         rules.system = system.iter().map(|p| rules.fold(p)).collect();
+        // Tests run in the temporary folder, which is one of these.
+        rules.open = &[];
         rules
     }
 
@@ -52,6 +55,7 @@ impl Rules {
             mac,
             home: None,
             system: if mac { MAC_SYSTEM } else { LINUX_SYSTEM }.iter().map(PathBuf::from).collect(),
+            open: OPEN,
             anchors: ANCHORS.iter().chain(OPEN).map(PathBuf::from).collect(),
             secrets: Vec::new(),
             app_data: Vec::new(),
@@ -95,7 +99,7 @@ impl Rules {
         if self.anchors.iter().any(|a| a.starts_with(&p)) {
             return block("The system, your programs or your account depend on this folder. Pick something inside it.");
         }
-        if self.system.iter().any(|s| p.starts_with(s)) && !OPEN.iter().any(|o| p.starts_with(o)) {
+        if self.system.iter().any(|s| p.starts_with(s)) && !self.open.iter().any(|o| p.starts_with(o)) {
             return block(if self.mac {
                 "This belongs to macOS. Use System Settings > General > Storage to clean it safely."
             } else {

@@ -2025,7 +2025,7 @@ mod tests {
             let at = r.app.tree.as_ref().unwrap().path(r.app.zoom).strip_prefix(&r.dir).unwrap().to_path_buf();
             (at, r.app.click_opened)
         };
-        let inner = PathBuf::from(r"docs\inner");
+        let inner = PathBuf::from("docs").join("inner");
         assert_eq!(shown("pause", [1.0, 0.35, 0.2]), (inner.clone(), true));
         assert_eq!(shown("triple", [1.0, 0.2, 0.2]), (inner, false));
     }
