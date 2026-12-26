@@ -3,6 +3,7 @@ name = "diskquilt"
 version = "0.7.0"
 edition = "2024"
 rust-version = "1.93"
+license = "MIT"
 description = "A treemap disk-space viewer and cleaner for Windows"
 repository = "https://github.com/TravinDSO/diskquilt"
 

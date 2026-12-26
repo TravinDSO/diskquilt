@@ -82,3 +82,7 @@ Needs Rust 1.93 or later. The exe ends up in `target/release`.
 `src/scan.rs` reads the disk, `tree.rs` holds the results, `layout.rs` computes the
 blocks, `app.rs` is the window, `win.rs` wraps Windows APIs. `search.rs`, `history.rs`, `live.rs` and `dupes.rs`
 are the features of those names; `mcp.rs` and `app/assist.rs` serve assistants.
+
+## License
+
+[MIT](LICENSE)
