@@ -5,6 +5,10 @@ sized by the disk space it really uses.
 
 ![DiskQuilt showing a folder as blocks](docs/main.png)
 
+| macOS | Linux |
+| --- | --- |
+| ![DiskQuilt on macOS](docs/macos.png) | ![DiskQuilt on Linux](docs/linux.png) |
+
 ## Run
 
 Download the file for your system from [Releases](https://github.com/TravinDSO/diskquilt/releases).
@@ -38,7 +42,7 @@ On a Mac, read Cmd for Ctrl, and Trash for Recycle Bin. On Linux it is the Trash
 | See what changed since an earlier scan | What Grew |
 | Find files with identical contents | Duplicates |
 | Delete to the Recycle Bin | Del (Cmd+Backspace on a Mac), or right-click |
-| Rescan everything / one folder | F5 or Ctrl+R / right-click |
+| Rescan everything / one folder | F5 (Cmd+R on a Mac) / right-click |
 | Color by depth, file type or age | Setup |
 | Turn zoom animation off | Setup (it also follows the system's own setting) |
 

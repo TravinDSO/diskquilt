@@ -16,7 +16,8 @@ fn main() -> eframe::Result {
             .with_app_id("diskquilt")
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([560.0, 360.0])
-            .with_icon(icon()),
+            // An empty icon keeps the one in the Mac app bundle.
+            .with_icon(if cfg!(target_os = "macos") { egui::IconData::default() } else { icon() }),
         ..Default::default()
     };
     eframe::run_native("DiskQuilt", options, Box::new(|cc| Ok(Box::new(App::new(cc, start)))))
