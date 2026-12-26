@@ -12,7 +12,7 @@ use crate::protect::{Rules, Verdict};
 use crate::scan::{Progress, scan, scan_with};
 use crate::search::{CONTAINS, Found, search};
 use crate::tree::{DUPLICATE, HARDLINK, LINK, NodeId, ROOT, Tree};
-use crate::win::{self, Bin, BinPolicy, Drive, Space};
+use crate::sys::{self, BIN, Bin, BinPolicy, Drive, Space};
 use eframe::egui::{
     self, Align2, Button, Color32, FontId, Key, Mesh, Pos2, ProgressBar, Rect, RichText, Sense, Shape, Stroke,
     StrokeKind, Ui, pos2, text::LayoutJob, vec2,
@@ -79,7 +79,7 @@ enum Event {
     Live { generation: u64, signal: Signal },
     /// Folders that appeared while watching, now scanned.
     Arrived { generation: u64, folders: Vec<(PathBuf, Tree)> },
-    Bin(Bin),
+    Bin { root: PathBuf, bin: Bin },
     Duplicate { run: u64, group: dupes::Group },
     DuplicatesDone { run: u64 },
     Asked(mcp::Request),
@@ -246,7 +246,7 @@ impl App {
         let settings = cc.storage.and_then(|s| eframe::get_value(s, "settings")).unwrap_or_default();
         let app = Self::with(cc.egui_ctx.clone(), hwnd, settings, history::default_dir(), start);
         let (tx, ctx) = (app.tx.clone(), app.ctx.clone());
-        mcp::serve(mcp::default_pipe(), app.clients.clone(), move |r| {
+        mcp::serve(mcp::default_address(), app.clients.clone(), move |r| {
             let _ = tx.send(Event::Asked(r));
             ctx.request_repaint();
         });
@@ -264,7 +264,7 @@ impl App {
         let mut app = App {
             settings,
             rules: Arc::new(Rules::from_system()),
-            admin: win::is_admin(),
+            admin: sys::is_admin(),
             hwnd,
             tx,
             rx,
@@ -285,7 +285,7 @@ impl App {
             view: None,
             zooming: None,
             click_opened: false,
-            system_animations: win::animations_enabled(),
+            system_animations: sys::animations_enabled(),
             status: String::new(),
             tree_generation: 0,
             watcher: None,
@@ -325,20 +325,21 @@ impl App {
 
     fn show_open(&mut self) {
         self.dialog = Some(Dialog::Open);
-        self.spawn(|| Event::Drives(win::drives()));
+        self.spawn(|| Event::Drives(sys::drives()));
     }
 
     fn start_scan(&mut self, path: PathBuf) {
         if self.busy.is_some() {
             return;
         }
+        let path = sys::resolve(path);
         self.cancel_scan();
         self.dialog = None;
         self.generation += 1;
         let generation = self.generation;
         let progress = Arc::new(Progress::default());
-        let expected = win::is_volume_root(&path)
-            .then(|| win::space(&path).map(|s| s.total - s.free))
+        let expected = sys::is_volume_root(&path)
+            .then(|| sys::space(&path).map(|s| s.total - s.free))
             .flatten();
         // Start watching first, so changes made while scanning are not lost.
         let watcher = self.settings.live.then(|| self.watch(&path, generation));
@@ -400,10 +401,9 @@ impl App {
                 return;
             }
         };
-        let bin = self.bin_root.join("$Recycle.Bin");
-        if updates.iter().any(|(d, _)| d.starts_with(&bin)) {
-            let root = self.bin_root.clone();
-            self.spawn(move || Event::Bin(win::bin(&root)));
+        let bins = sys::bin_dirs(&self.bin_root);
+        if updates.iter().any(|(d, _)| bins.iter().any(|b| d.starts_with(b))) {
+            self.look_in_bin();
         }
         let mut unknown = Vec::new();
         let Some((new_dirs, moved)) = self.change_tree(|tree| {
@@ -463,7 +463,7 @@ impl App {
         let free = |v: &Option<Space>| v.map_or(0, |s| s.free);
         let before = free(&self.volume);
         if self.volume.is_some() {
-            self.volume = win::space(&tree.base).or(self.volume);
+            self.volume = sys::space(&tree.base).or(self.volume);
         }
         self.drift += moved + before.abs_diff(free(&self.volume));
         // Redraw only for changes big enough to see, so blocks don't twitch under the pointer.
@@ -473,6 +473,12 @@ impl App {
         if stale || self.drift > (tree.node(self.zoom).size / 500).max(1) {
             self.revision += 1;
         }
+    }
+
+    /// Find out what the Recycle Bin holds, which can take a while.
+    fn look_in_bin(&self) {
+        let root = self.bin_root.clone();
+        self.spawn(move || Event::Bin { bin: sys::bin(&root), root });
     }
 
     /// Recompute everything derived from the tree. Runs whenever the picture is rebuilt.
@@ -497,10 +503,14 @@ impl App {
 
     fn refresh_volume(&mut self) {
         let Some(tree) = &self.tree else { return };
-        self.volume = win::is_volume_root(&tree.base).then(|| win::space(&tree.base)).flatten();
-        self.bin_root = win::volume_root(&tree.base);
-        self.bin = win::bin(&self.bin_root);
+        self.volume = sys::is_volume_root(&tree.base).then(|| sys::space(&tree.base)).flatten();
         self.denied = tree.denied_count();
+        let root = sys::volume_root(&tree.base);
+        if root != self.bin_root {
+            self.bin = Bin::default();
+            self.bin_root = root;
+        }
+        self.look_in_bin();
         self.revision += 1;
     }
 
@@ -599,7 +609,8 @@ impl App {
                     self.after_live(moved.unwrap_or(0));
                 }
             }
-            Event::Bin(bin) => self.bin = bin,
+            Event::Bin { root, bin } if root == self.bin_root => self.bin = bin,
+            Event::Bin { .. } => {}
             Event::Duplicate { run, group } => {
                 if run == self.dupes_run
                     && let (Some(d), Some(tree)) = (&mut self.dupes, &self.tree)
@@ -695,7 +706,7 @@ impl App {
             .copied()
             .filter(|&i| !self.selection.iter().any(|&o| o != i && tree.is_within(i, o)))
             .collect();
-        let policy = win::bin_policy(&self.bin_root);
+        let policy = sys::bin_policy(&self.bin_root);
         let mut blocked = (policy == BinPolicy::Unavailable).then(|| {
             "This drive has no active Recycle Bin, so deleting here would be permanent. \
              Use File Explorer if you are sure."
@@ -706,6 +717,10 @@ impl App {
         for id in ids {
             let n = tree.node(id);
             let path = tree.path(id);
+            // Elsewhere than on Windows, a folder can also be a whole drive.
+            if cfg!(unix) && (n.is_dir() && n.has(LINK) || sys::is_volume_root(&path)) {
+                blocked.get_or_insert(format!("{}\n\nThis is another drive, which can't be deleted.", path.display()));
+            }
             let note = match self.rules.check(&path, n.attributes & 4 != 0) {
                 Verdict::Allow => None,
                 Verdict::Warn(w) => Some(w),
@@ -738,29 +753,26 @@ impl App {
         }));
     }
 
-    /// The bin's own folder, so its block grows or shrinks after an action.
-    fn bin_node(&self) -> Option<PathBuf> {
-        let tree = self.tree.as_ref()?;
-        let id = tree.find_child(ROOT, "$Recycle.Bin")?;
-        self.volume.map(|_| tree.path(id))
+    /// The bin's own folders in the picture, so their blocks grow or shrink after an action.
+    fn bin_nodes(&self) -> Vec<PathBuf> {
+        let Some(tree) = &self.tree else { return Vec::new() };
+        let dirs = sys::bin_dirs(&self.bin_root);
+        dirs.iter().filter_map(|d| Some(tree.path(tree.lookup(d)?))).collect()
     }
 
     fn delete(&mut self, plan: DeletePlan) {
-        let (generation, hwnd, root, bin_node) = (self.tree_generation, self.hwnd, self.bin_root.clone(), self.bin_node());
-        self.busy = Some("Moving to the Recycle Bin…");
+        let (generation, hwnd, root, bin_nodes) = (self.tree_generation, self.hwnd, self.bin_root.clone(), self.bin_nodes());
+        self.busy = Some("Deleting…");
         self.spawn(move || {
             let paths: Vec<PathBuf> = plan.items.iter().map(|i| i.path.clone()).collect();
-            let before = win::bin(&root);
-            let error = win::recycle(&paths, hwnd).err();
-            let after = win::bin(&root);
+            let before = if sys::BIN_KEEPS_ALL { Bin::default() } else { sys::bin(&root) };
+            let error = sys::recycle(&paths, hwnd).err();
+            let after = if sys::BIN_KEEPS_ALL { Bin::default() } else { sys::bin(&root) };
             let mut c = Changes { generation, error, ..Default::default() };
             let mut removed = 0;
             for item in &plan.items {
                 // Believe the disk, not the request: items can be skipped or partly removed.
-                let there = PathBuf::from(<std::ffi::OsString as std::os::windows::ffi::OsStringExt>::from_wide(
-                    &win::extended(&item.path),
-                ));
-                match std::fs::symlink_metadata(&there) {
+                match std::fs::symlink_metadata(sys::long(&item.path)) {
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                         c.gone.push(item.path.clone());
                         removed += item.size;
@@ -769,14 +781,14 @@ impl App {
                     _ => {}
                 }
             }
-            if let Some(path) = bin_node {
-                rescan(&mut c, &path);
+            for path in &bin_nodes {
+                rescan(&mut c, path);
             }
             let n = c.gone.len();
             c.message = if n == 0 {
                 "Nothing was deleted.".into()
-            } else if after.items >= before.items + n as u64 {
-                format!("Moved {} to the Recycle Bin. Empty the bin to free the space.", bytes(removed))
+            } else if sys::BIN_KEEPS_ALL || after.items >= before.items + n as u64 {
+                format!("Moved {} to the {BIN}. Empty it to free the space.", bytes(removed))
             } else {
                 format!("Deleted {}. Windows did not keep all of it in the Recycle Bin.", bytes(removed))
             };
@@ -785,15 +797,15 @@ impl App {
     }
 
     fn empty_bin(&mut self) {
-        let (generation, hwnd, root, bin_node) = (self.tree_generation, self.hwnd, self.bin_root.clone(), self.bin_node());
-        self.busy = Some("Emptying the Recycle Bin…");
+        let (generation, hwnd, root, bin_nodes) = (self.tree_generation, self.hwnd, self.bin_root.clone(), self.bin_nodes());
+        self.busy = Some("Emptying…");
         self.spawn(move || {
-            let before = win::space(&root).map_or(0, |s| s.free);
-            let error = win::empty_bin(&root, hwnd).err();
-            let freed = win::space(&root).map_or(0, |s| s.free).saturating_sub(before);
+            let before = sys::space(&root).map_or(0, |s| s.free);
+            let error = sys::empty_bin(&root, hwnd).err();
+            let freed = sys::space(&root).map_or(0, |s| s.free).saturating_sub(before);
             let mut c = Changes { generation, error, message: format!("{} freed.", bytes(freed)), ..Default::default() };
-            if let Some(path) = bin_node {
-                rescan(&mut c, &path);
+            for path in &bin_nodes {
+                rescan(&mut c, path);
             }
             Event::Changed(c)
         });
@@ -810,9 +822,10 @@ impl App {
         });
     }
 
-    fn elevate(&mut self) {
+    /// Get to see what is hidden from this user.
+    fn unlock(&mut self) {
         let Some(tree) = &self.tree else { return };
-        match win::relaunch_as_admin(&tree.base) {
+        match sys::unlock(&tree.base) {
             Ok(true) => self.ctx.send_viewport_cmd(egui::ViewportCommand::Close),
             Ok(false) => {}
             Err(e) => self.dialog = Some(Dialog::Error(e)),
@@ -828,7 +841,7 @@ impl App {
             ui.add_enabled(on, Button::new(text)).on_hover_text(tip).clicked()
         };
         ui.horizontal_wrapped(|ui| {
-            if button(ui, idle, "Open…", "Choose a drive or folder (Ctrl+O)") {
+            if button(ui, idle, "Open…", &format!("Choose a drive or folder ({}+O)", sys::COMMAND_KEY)) {
                 self.show_open();
             }
             if button(ui, ready, "Reload", "Scan again (F5)") {
@@ -851,13 +864,13 @@ impl App {
             }
             ui.separator();
             if button(ui, ready && self.single().is_some(), "Run or Open", "Open with the default program") {
-                self.with_path(win::open);
+                self.with_path(sys::open);
             }
-            if button(ui, ready && self.can_delete(), "Delete", "Move the selection to the Recycle Bin (Del)") {
+            if button(ui, ready && self.can_delete(), "Delete", &format!("Move the selection to the {BIN} ({})", sys::DELETE_KEY)) {
                 self.plan_delete(None);
             }
-            let bin = if self.bin.items > 0 { format!("Empty Bin ({})", bytes(self.bin.bytes)) } else { "Empty Bin".into() };
-            if button(ui, ready && self.settings.allow_delete && self.bin.items > 0, &bin, "Permanently remove what is in this drive's Recycle Bin") {
+            let bin = if self.bin.items > 0 { format!("{} ({})", sys::EMPTY_BIN, bytes(self.bin.bytes)) } else { sys::EMPTY_BIN.into() };
+            if button(ui, ready && self.settings.allow_delete && self.bin.items > 0, &bin, &format!("Permanently remove what is in this drive's {BIN}")) {
                 self.dialog = Some(Dialog::EmptyBin);
             }
             ui.separator();
@@ -907,14 +920,13 @@ impl App {
                 }
                 if self.denied > 0 && self.scanning.is_none() {
                     let text = format!("{} folders unreadable", count(self.denied as u64));
-                    if self.admin {
-                        ui.label(text);
-                    } else if ui
-                        .link(text)
-                        .on_hover_text("Windows only shows these to administrators.\nClick to restart as administrator and scan again.")
-                        .clicked()
-                    {
-                        self.elevate();
+                    match sys::UNLOCK_HINT {
+                        Some(hint) if !self.admin => {
+                            if ui.link(text).on_hover_text(hint).clicked() {
+                                self.unlock();
+                            }
+                        }
+                        _ => drop(ui.label(text)),
                     }
                     ui.separator();
                 }
@@ -1182,7 +1194,7 @@ impl App {
             response.context_menu(|ui| self.context_menu(ui));
         }
         if run {
-            self.with_path(win::open);
+            self.with_path(sys::open);
         }
         if let Some(id) = zoom {
             self.zoom_to(id);
@@ -1204,18 +1216,18 @@ impl App {
         }
         ui.separator();
         if item(ui, single.is_some(), "Run or Open") {
-            self.with_path(win::open);
+            self.with_path(sys::open);
         }
-        if item(ui, single.is_some(), "Show in Explorer") {
-            self.with_path(win::reveal);
+        if item(ui, single.is_some(), &format!("Show in {}", sys::FILE_MANAGER)) {
+            self.with_path(sys::reveal);
         }
         if item(ui, single.is_some(), "Copy Path")
             && let Some(p) = self.selected_path()
         {
             ui.ctx().copy_text(p.display().to_string());
         }
-        if item(ui, single.is_some(), "Properties") {
-            self.with_path(win::properties);
+        if item(ui, single.is_some(), sys::PROPERTIES) {
+            self.with_path(sys::properties);
         }
         if is_dir && item(ui, idle, "Rescan This Folder") {
             self.rescan_folder(single.unwrap());
@@ -1237,7 +1249,9 @@ impl App {
             // Typing in the search box: Delete and Backspace edit the text, not the disk.
         } else if ctx.input(|i| i.modifiers.command && i.key_pressed(Key::O)) {
             self.show_open();
-        } else if pressed(Key::F5) {
+        } else if cfg!(target_os = "macos") && ctx.input(|i| i.modifiers.command && i.key_pressed(Key::Backspace)) {
+            self.plan_delete(None);
+        } else if pressed(Key::F5) || ctx.input(|i| i.modifiers.command && i.key_pressed(Key::R)) {
             self.reload();
         } else if pressed(Key::Delete) {
             self.plan_delete(None);
@@ -1367,10 +1381,10 @@ impl App {
             }
             Dialog::EmptyBin => {
                 ui.set_width(420.0);
-                ui.heading("Empty the Recycle Bin?");
+                ui.heading(format!("{}?", sys::EMPTY_BIN));
                 ui.add_space(4.0);
                 ui.label(format!(
-                    "{} items ({}) in the Recycle Bin on {} will be permanently deleted, \
+                    "{} items ({}) in the {BIN} on {} will be permanently deleted, \
                      including anything you deleted outside this program. This can't be undone.",
                     count(self.bin.items),
                     bytes(self.bin.bytes),
@@ -1410,7 +1424,7 @@ impl App {
             (After::Pick, _) => {
                 let hwnd = self.hwnd;
                 self.busy = Some("Choosing a folder…");
-                self.spawn(move || Event::Picked(win::pick_folder(hwnd)));
+                self.spawn(move || Event::Picked(sys::pick_folder(hwnd)));
             }
             (After::Delete, Dialog::Delete(plan)) => self.delete(plan),
             (After::Delete, _) => {}
@@ -1542,7 +1556,7 @@ fn delete_dialog(ui: &mut Ui, plan: &DeletePlan) -> Option<bool> {
         ui.label(RichText::new(format!("“{reason}”")).italics());
         ui.add_space(6.0);
     }
-    ui.heading(format!("Move {} to the Recycle Bin?", bytes(plan.total)));
+    ui.heading(format!("Move {} to the {BIN}?", bytes(plan.total)));
     ui.weak(format!("{} {}", count(files), if files == 1 { "file" } else { "files" }));
     ui.add_space(4.0);
     egui::ScrollArea::vertical().max_height(240.0).show(ui, |ui| {
@@ -1588,7 +1602,7 @@ fn delete_dialog(ui: &mut Ui, plan: &DeletePlan) -> Option<bool> {
         if !armed {
             ui.ctx().request_repaint_after(Duration::from_millis(200));
         }
-        let confirm = ui.add_enabled(armed, danger("Move to Recycle Bin")).clicked();
+        let confirm = ui.add_enabled(armed, danger(&format!("Move to {BIN}"))).clicked();
         if cancel { Some(false) } else { confirm.then_some(true) }
     })
     .inner
@@ -1635,7 +1649,7 @@ fn tooltip(ui: &mut Ui, tree: &Tree, item: Item) {
         Item::Unseen(b) => {
             ui.strong("System and unreadable data");
             ui.label(bytes(b));
-            ui.label("In use, but not visible as files: restore points, file system data and protected folders.");
+            ui.label("In use, but not visible as files: snapshots, file system data and protected folders.");
             return;
         }
         Item::Node(id) => id,
@@ -1650,7 +1664,7 @@ fn tooltip(ui: &mut Ui, tree: &Tree, item: Item) {
     } else {
         ui.label(bytes(n.size));
     }
-    if let Some((date, time)) = win::local_time(n.modified) {
+    if let Some((date, time)) = sys::local_time(n.modified) {
         ui.label(format!("Changed {date} {time}"));
     }
     let mut tags = Vec::new();
@@ -1697,7 +1711,7 @@ fn tile_labels(tree: &Tree, t: &Tile, sizes: bool, out: &mut Vec<Label>) {
         lines.push(bytes(size));
         if let Item::Node(id) = t.item
             && t.rect.height() >= 3.0 * LINE + 4.0
-            && let Some((date, _)) = win::local_time(tree.node(id).modified)
+            && let Some((date, _)) = sys::local_time(tree.node(id).modified)
         {
             lines.push(date);
         }
@@ -1859,6 +1873,11 @@ fn count(n: u64) -> String {
 mod tests {
     use super::*;
 
+    /// A path as this system shows it.
+    fn native(path: &str) -> String {
+        path.replace('/', std::path::MAIN_SEPARATOR_STR)
+    }
+
     /// Runs the real interface without a window.
     struct Robot {
         app: App,
@@ -1870,11 +1889,11 @@ mod tests {
     impl Robot {
         /// Scans `docs` (a.txt, inner\\b.txt) and `big.zip`, in a temp folder.
         fn new(name: &str) -> Self {
-            let dir = std::env::temp_dir().join(format!("diskquilt-ui-{}-{name}", std::process::id()));
-            std::fs::create_dir_all(dir.join(r"docs\inner")).unwrap();
+            let dir = sys::resolve(std::env::temp_dir()).join(format!("diskquilt-ui-{}-{name}", std::process::id()));
+            std::fs::create_dir_all(dir.join("docs/inner")).unwrap();
             std::fs::write(dir.join("big.zip"), vec![1; 900_000]).unwrap();
-            std::fs::write(dir.join(r"docs\a.txt"), vec![1; 300_000]).unwrap();
-            std::fs::write(dir.join(r"docs\inner\b.txt"), vec![1; 200_000]).unwrap();
+            std::fs::write(dir.join("docs/a.txt"), vec![1; 300_000]).unwrap();
+            std::fs::write(dir.join("docs/inner/b.txt"), vec![1; 200_000]).unwrap();
             let ctx = egui::Context::default();
             let settings = Settings { live: false, ..Settings::default() };
             let app = App::with(ctx.clone(), 0, settings, Some(dir.with_extension("history")), Some(dir.clone()));
@@ -1970,7 +1989,7 @@ mod tests {
         let p = r.at("a.txt");
         r.frame(vec![egui::Event::PointerMoved(p)]);
         let text = r.settle();
-        assert!(text.contains(r"docs\a.txt") && text.contains("Changed 20"), "no tooltip in:\n{text}");
+        assert!(text.contains(&native("docs/a.txt")) && text.contains("Changed 20"), "no tooltip in:\n{text}");
     }
 
     #[test]
@@ -2056,7 +2075,7 @@ mod tests {
         let mut r = Robot::new("menu");
         let text = r.click(r.at("a.txt"), Secondary, 1);
         assert_eq!(r.selected(), ["a.txt"]);
-        for entry in ["Show in Explorer", "Copy Path", "Properties", "Delete…"] {
+        for entry in [sys::FILE_MANAGER, "Copy Path", sys::PROPERTIES, "Delete…"] {
             assert!(text.contains(entry), "{entry} missing in:\n{text}");
         }
     }
@@ -2066,12 +2085,12 @@ mod tests {
         let mut r = Robot::new("ask");
         r.click(r.at("docs"), Primary, 1);
         let text = r.key(Key::Delete);
-        assert!(text.contains("to the Recycle Bin?") && text.contains("2 files"), "{text}");
+        assert!(text.contains(&format!("to the {BIN}?")) && text.contains("2 files"), "{text}");
         r.key(Key::Enter);
         assert!(r.app.busy.is_none(), "Enter alone must never confirm");
         r.key(Key::Escape);
         assert!(r.app.dialog.is_none());
-        assert!(r.dir.join(r"docs\a.txt").exists());
+        assert!(r.dir.join("docs/a.txt").exists());
     }
 
     #[test]
@@ -2079,10 +2098,10 @@ mod tests {
         let mut r = Robot::new("blocked");
         // Pretend the scanned folder is the user's profile, so its parent chain is off limits.
         let docs = r.dir.join("docs");
-        r.app.rules = Arc::new(Rules::new(|v| (v == "USERPROFILE").then(|| docs.clone()), vec![]));
+        r.app.rules = Arc::new(Rules::for_test(None, Some(docs)));
         r.click(r.at("docs"), Primary, 1);
         let text = r.key(Key::Delete);
-        assert!(text.contains("can't be deleted") && !text.contains("Move to Recycle Bin"), "{text}");
+        assert!(text.contains("can't be deleted") && !text.contains("Move to "), "{text}");
         r.key(Key::Escape);
         r.app.settings.allow_delete = false;
         r.click(r.at("a.txt"), Primary, 1);
@@ -2146,8 +2165,8 @@ mod tests {
         r.click(r.at("docs"), Primary, 2);
         assert_eq!(r.total(), 1_400_000);
         std::thread::sleep(Duration::from_millis(400));
-        std::fs::create_dir_all(r.dir.join(r"docs\fresh\deep")).unwrap();
-        std::fs::write(r.dir.join(r"docs\fresh\deep\c.bin"), vec![1; 700_000]).unwrap();
+        std::fs::create_dir_all(r.dir.join("docs/fresh/deep")).unwrap();
+        std::fs::write(r.dir.join("docs/fresh/deep/c.bin"), vec![1; 700_000]).unwrap();
         std::fs::remove_file(r.dir.join("big.zip")).unwrap();
         let text = r.until("new folder", |a| a.tree.as_ref().unwrap().node(ROOT).logical == 1_200_000);
         assert!(text.contains("fresh"), "{text}");
@@ -2159,7 +2178,7 @@ mod tests {
     #[test]
     fn shows_what_grew_since_the_last_scan() {
         let mut r = Robot::new("grew");
-        std::fs::write(r.dir.join(r"docs\a.txt"), vec![1; 9 << 20]).unwrap();
+        std::fs::write(r.dir.join("docs/a.txt"), vec![1; 9 << 20]).unwrap();
         // Snapshots are named by time, so let the clock move on.
         std::thread::sleep(Duration::from_millis(20));
         r.key(Key::F5);
@@ -2168,13 +2187,13 @@ mod tests {
         let text = r.settle();
         assert!(text.contains("Biggest changes") && text.contains("+9.00 MB"), "{text}");
         let v = r.ask("what_grew", serde_json::json!({})).unwrap();
-        assert!(v["changes"][0]["path"].as_str().unwrap().ends_with(r"docs\a.txt"), "{v}");
+        assert!(v["changes"][0]["path"].as_str().unwrap().ends_with(&native("docs/a.txt")), "{v}");
     }
 
     #[test]
     fn duplicates_are_listed_and_last_copies_guarded() {
         let mut r = Robot::new("dupes");
-        for name in ["one.bin", r"docs\two.bin"] {
+        for name in ["one.bin", "docs/two.bin"] {
             std::fs::write(r.dir.join(name), vec![3; 4 << 20]).unwrap();
         }
         r.key(Key::F5);
@@ -2187,7 +2206,7 @@ mod tests {
         assert!(!r.key(Key::Delete).contains("No copy would be left"));
         r.key(Key::Escape);
         let tree = r.app.tree.as_ref().unwrap();
-        r.app.selection = ["one.bin", r"docs\two.bin"].iter().map(|n| tree.lookup(&r.dir.join(n)).unwrap()).collect();
+        r.app.selection = ["one.bin", "docs/two.bin"].iter().map(|n| tree.lookup(&r.dir.join(n)).unwrap()).collect();
         assert!(r.key(Key::Delete).contains("No copy would be left"));
         r.key(Key::Escape);
         assert!(r.dir.join("one.bin").exists());
@@ -2207,10 +2226,10 @@ mod tests {
         assert!(v["items"][0]["path"].as_str().unwrap().ends_with("a.txt"), "{v}");
         assert_eq!(r.ask("largest_files", json!({ "unchanged_for_days": 5 })).unwrap()["items"], json!([]));
         assert_eq!(r.ask("search", json!({ "query": "*.txt" })).unwrap()["matches"], 2);
-        assert!(r.ask("item_info", json!({ "path": format!(r"{dir}\nope") })).is_err());
+        assert!(r.ask("item_info", json!({ "path": format!("{dir}/nope") })).is_err());
         assert!(r.ask("made_up", json!({})).is_err());
 
-        let b = format!(r"{dir}\docs\inner\b.txt");
+        let b = native(&format!("{dir}/docs/inner/b.txt"));
         assert!(r.ask("show_in_window", json!({ "path": b })).is_err(), "a wrong argument must not claim success");
         r.ask("show_in_window", json!({ "paths": [b], "search": "txt" })).unwrap();
         assert_eq!(r.selected(), ["b.txt"]);

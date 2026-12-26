@@ -3,9 +3,9 @@
 //! Sizes are stored for items of at least 1 MB. Smaller ones leave only a short
 //! fingerprint, enough to tell "grew" from "new", so a full drive takes megabytes. Snapshots never leave this computer.
 
+use crate::sys::{self, CASE_BLIND, UNIX_EPOCH_FILETIME, Unit};
 use crate::tree::{NodeId, ROOT, Tree};
 use std::collections::{HashMap, HashSet};
-use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::{fs, io};
 
@@ -17,8 +17,13 @@ fn fnv(units: impl IntoIterator<Item = u16>) -> u64 {
     units.into_iter().fold(0xcbf2_9ce4_8422_2325, |h, c| (h ^ c as u64).wrapping_mul(0x0100_0000_01b3))
 }
 
+/// Names are stored in 16-bit units on every system.
+fn wide(name: &[Unit]) -> impl Iterator<Item = u16> + '_ {
+    name.iter().map(|&c| u32::from(c) as u16)
+}
+
 pub fn default_dir() -> Option<PathBuf> {
-    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join(r"DiskQuilt\history"))
+    sys::data_dir().map(|d| d.join("history"))
 }
 
 /// One stored scan.
@@ -32,7 +37,9 @@ pub struct Stamp {
 }
 
 fn prefix(base: &Path) -> String {
-    format!("{:016x}", fnv(base.to_string_lossy().to_lowercase().encode_utf16()))
+    let name = base.to_string_lossy();
+    let name = if CASE_BLIND { name.to_lowercase() } else { name.into_owned() };
+    format!("{:016x}", fnv(name.encode_utf16()))
 }
 
 /// Stored scans of `base`, newest first.
@@ -67,14 +74,14 @@ pub fn save(dir: &Path, tree: &Tree, time: i64, admin: bool) -> io::Result<()> {
         out.extend(parent.to_le_bytes());
         out.extend(tree.node(id).size.to_le_bytes());
         out.extend((name.len() as u16).to_le_bytes());
-        out.extend(name.iter().flat_map(|c| c.to_le_bytes()));
+        out.extend(wide(name).flat_map(u16::to_le_bytes));
         let me = at as u32;
         let mut small = Vec::new();
         for c in tree.children(id) {
             if tree.node(c).size >= MIN_SIZE {
                 queue.push((c, me));
             } else {
-                small.push(fnv(tree.name_units(c).iter().copied()) as u32);
+                small.push(fnv(wide(tree.name_units(c))) as u32);
             }
         }
         small.sort_unstable();
@@ -173,7 +180,7 @@ impl Growth {
                 continue;
             }
             for c in tree.children(id) {
-                let hash = fnv(tree.name_units(c).iter().copied());
+                let hash = fnv(wide(tree.name_units(c)));
                 let known = entry.and_then(|e| old.index.get(&(e, hash)));
                 if known.is_some() {
                     stack.push((c, known.copied()));
@@ -242,24 +249,24 @@ impl Growth {
 /// Current time as a FILETIME.
 pub fn now() -> i64 {
     let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-    (since.as_nanos() / 100) as i64 + 116_444_736_000_000_000
+    (since.as_nanos() / 100) as i64 + UNIX_EPOCH_FILETIME
 }
 
-/// `C:\` and `c:\` are the same place.
+/// On Windows, `C:\` and `c:\` are the same place.
 pub fn same_base(a: &Path, b: &Path) -> bool {
-    a.as_os_str().encode_wide().count() == b.as_os_str().encode_wide().count()
-        && a.to_string_lossy().eq_ignore_ascii_case(&b.to_string_lossy())
+    a == b || CASE_BLIND && a.as_os_str().eq_ignore_ascii_case(b.as_os_str())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::test_path;
     use crate::tree::tests::add;
 
     const MB: u64 = 1 << 20;
 
     fn tree(video: u64, extra: bool) -> Tree {
-        let mut t = Tree::new(Path::new(r"C:\"), false);
+        let mut t = Tree::new(&test_path(r"C:\"), false);
         let mut top = vec![("media", true, 0, 0), ("same", false, 50 * MB, 0), ("tiny", false, 9, 0)];
         if extra {
             top.push(("new", true, 0, 0));
@@ -277,9 +284,9 @@ mod tests {
     fn round_trip_and_growth() {
         let dir = std::env::temp_dir().join(format!("diskquilt-history-{}", std::process::id()));
         save(&dir, &tree(10 * MB, false), 1000, false).unwrap();
-        let stamps = list(&dir, Path::new(r"c:\"));
+        let stamps = list(&dir, &test_path(r"c:\"));
         assert_eq!(stamps.len(), 1);
-        assert!(list(&dir, Path::new(r"D:\")).is_empty());
+        assert!(list(&dir, &test_path(r"D:\")).is_empty());
         let old = stamps[0].load().unwrap();
         fs::remove_dir_all(&dir).unwrap();
 
@@ -299,7 +306,7 @@ mod tests {
         // Going back: the vanished folder shows up as a loss where it used to be.
         let dir = dir.with_extension("back");
         save(&dir, &now, 2000, false).unwrap();
-        let then = list(&dir, Path::new(r"C:\"))[0].load().unwrap();
+        let then = list(&dir, &test_path(r"C:\"))[0].load().unwrap();
         fs::remove_dir_all(&dir).unwrap();
         let back = tree(40 * MB, false);
         assert_eq!(Growth::compare(&back, &then).biggest(&back, 9), [(ROOT, -20 * MB as i64)]);
@@ -308,7 +315,7 @@ mod tests {
     #[test]
     fn small_items_that_grow_are_not_new() {
         let build = |log: u64| {
-            let mut t = Tree::new(Path::new(r"C:\"), false);
+            let mut t = Tree::new(&test_path(r"C:\"), false);
             let d = add(&mut t, ROOT, &[("app", true, 0, 0), ("big", false, 9 * MB, 0)]);
             add(&mut t, d, &[("log", false, log, 0)]);
             t.finalize();
@@ -316,10 +323,10 @@ mod tests {
         };
         let dir = std::env::temp_dir().join(format!("diskquilt-small-{}", std::process::id()));
         save(&dir, &build(10), 1, false).unwrap();
-        let old = list(&dir, Path::new(r"C:\"))[0].load().unwrap();
+        let old = list(&dir, &test_path(r"C:\"))[0].load().unwrap();
         fs::remove_dir_all(&dir).unwrap();
         let now = build(8 * MB);
-        let log = now.lookup(Path::new(r"C:\app\log")).unwrap();
+        let log = now.lookup(&test_path(r"C:\app\log")).unwrap();
         let g = Growth::compare(&now, &old);
         assert_eq!(g.biggest(&now, 9), [(log, 8 * MB as i64)]);
         assert!(!g.is_new(&now, log));

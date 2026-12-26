@@ -1,5 +1,6 @@
 //! Everything that talks to the Windows shell and volume APIs.
 
+use super::{Bin, BinPolicy, Drive, Space};
 use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf, Prefix};
@@ -22,24 +23,75 @@ const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
 const DRIVE_CDROM: u32 = 5;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Space {
-    pub total: u64,
-    pub free: u64,
+/// One element of a file name, exactly as the system stores it.
+pub type Unit = u16;
+pub const SEPARATOR: Unit = b'\\' as Unit;
+/// Whether names that differ only in letter case mean the same file.
+pub const CASE_BLIND: bool = true;
+
+pub const BIN: &str = "Recycle Bin";
+pub const EMPTY_BIN: &str = "Empty Bin";
+pub const FILE_MANAGER: &str = "Explorer";
+/// Whether everything moved to the bin really stays there.
+pub const BIN_KEEPS_ALL: bool = false;
+pub const PROPERTIES: &str = "Properties";
+pub const COMMAND_KEY: &str = "Ctrl";
+pub const DELETE_KEY: &str = "Del";
+/// How to see folders this user can't read, if there is a way.
+pub const UNLOCK_HINT: Option<&str> =
+    Some("Windows only shows these to administrators.\nClick to restart as administrator and scan again.");
+
+pub fn units(name: &OsStr) -> Vec<Unit> {
+    name.encode_wide().collect()
 }
 
-#[derive(Clone, Debug)]
-pub struct Drive {
-    pub root: PathBuf,
-    pub label: String,
-    pub kind: &'static str,
-    pub space: Space,
+pub fn from_units(units: &[Unit]) -> OsString {
+    OsString::from_wide(units)
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq)]
-pub struct Bin {
-    pub bytes: u64,
-    pub items: u64,
+pub fn lossy(units: &[Unit]) -> String {
+    String::from_utf16_lossy(units)
+}
+
+/// Append a name to `out` as UTF-16.
+pub fn push_utf16(units: &[Unit], out: &mut Vec<u16>) {
+    out.extend_from_slice(units);
+}
+
+/// Path in the form the scanner uses.
+pub fn raw(path: &Path) -> Vec<Unit> {
+    extended(path)
+}
+
+pub fn raw_display(raw: &[Unit]) -> String {
+    lossy(&raw[4.min(raw.len())..])
+}
+
+/// `path` in a form that works at any length.
+pub fn long(path: &Path) -> PathBuf {
+    from_units(&extended(path)).into()
+}
+
+/// Open a file for reading from start to end, without downloading it from the cloud.
+pub fn open_to_read(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let flags = FILE_FLAG_OPEN_NO_RECALL | FILE_FLAG_SEQUENTIAL_SCAN;
+    std::fs::OpenOptions::new().read(true).custom_flags(flags.0).open(long(path))
+}
+
+/// The place to scan when asked for `path`.
+pub fn resolve(path: PathBuf) -> PathBuf {
+    path
+}
+
+/// Where this program keeps its own files.
+pub fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|d| PathBuf::from(d).join("DiskQuilt"))
+}
+
+/// Folders holding what was deleted from the volume at `root`.
+pub fn bin_dirs(root: &Path) -> Vec<PathBuf> {
+    vec![root.join("$Recycle.Bin")]
 }
 
 fn h(p: &Path) -> HSTRING {
@@ -51,7 +103,7 @@ fn from_buf(buf: &[u16]) -> String {
 }
 
 /// `\\?\` form of an absolute path, without a terminating NUL. Lifts the 260-character limit.
-pub fn extended(path: &Path) -> Vec<u16> {
+fn extended(path: &Path) -> Vec<u16> {
     let mut s: Vec<u16> = path
         .as_os_str()
         .encode_wide()
@@ -141,14 +193,6 @@ pub fn bin(root: &Path) -> Bin {
         Ok(()) => Bin { bytes: info.i64Size.max(0) as u64, items: info.i64NumItems.max(0) as u64 },
         Err(_) => Bin::default(),
     }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub enum BinPolicy {
-    /// The drive has no Recycle Bin, or it is switched off: deleting is permanent.
-    Unavailable,
-    /// Largest total the bin holds, when known.
-    Limit(Option<u64>),
 }
 
 pub fn bin_policy(root: &Path) -> BinPolicy {
@@ -293,7 +337,7 @@ pub fn is_admin() -> bool {
 }
 
 /// Start an elevated copy looking at `path`. `Ok(false)` if the user declined the UAC prompt.
-pub fn relaunch_as_admin(path: &Path) -> Result<bool, String> {
+pub fn unlock(path: &Path) -> Result<bool, String> {
     let exe = std::env::current_exe().map_err(|e| e.to_string())?;
     // A trailing backslash would escape the closing quote ("C:\"), so double it.
     let mut arg = OsString::from("\"");
@@ -319,7 +363,10 @@ pub fn relaunch_as_admin(path: &Path) -> Result<bool, String> {
 }
 
 /// When elevated, allow *reading* folders whose permissions exclude administrators.
-pub fn enable_backup_privilege() {
+pub fn prepare() {
+    if !is_admin() {
+        return;
+    }
     unsafe {
         let mut token = HANDLE::default();
         if OpenProcessToken(GetCurrentProcess(), TOKEN_ADJUST_PRIVILEGES | TOKEN_QUERY, &mut token).is_err() {

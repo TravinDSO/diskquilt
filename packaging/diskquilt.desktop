@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=DiskQuilt
+Comment=See what is filling your disk, and clean it up
+Exec=diskquilt %f
+Icon=diskquilt
+StartupWMClass=diskquilt
+Categories=System;Filesystem;Utility;
+MimeType=inode/directory;
+Terminal=false

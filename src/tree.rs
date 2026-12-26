@@ -3,9 +3,8 @@
 //! Nodes live in one flat arena and a directory's children are always a
 //! contiguous index range, so millions of files stay cheap to hold and walk.
 
+use crate::sys::{self, CASE_BLIND, Unit};
 use std::collections::HashMap;
-use std::ffi::OsString;
-use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 
 pub type NodeId = u32;
@@ -66,7 +65,7 @@ pub struct Entry {
 /// Everything directly inside one folder.
 #[derive(Default)]
 pub struct Listing {
-    pub names: Vec<u16>,
+    pub names: Vec<Unit>,
     pub entries: Vec<Entry>,
 }
 
@@ -87,11 +86,11 @@ const LINK_CHECK: u64 = 1 << 20;
 pub struct Tree {
     pub base: PathBuf,
     pub nodes: Vec<Node>,
-    names: Vec<u16>,
+    names: Vec<Unit>,
     file_ids: Vec<u64>,
     /// Same ranges as `nodes`, but each directory's children sorted largest first.
     order: Vec<NodeId>,
-    /// Whether file ids identify files reliably (NTFS), enabling hard-link detection.
+    /// Whether file ids identify files reliably, enabling hard-link detection.
     pub dedup: bool,
     /// Hard-link attribution may be off until the next [`Tree::finalize`].
     pub needs_full: bool,
@@ -125,9 +124,9 @@ impl Tree {
     }
 
     /// Append the complete listing of `parent`; returns the id of the first child.
-    pub fn add_children(&mut self, parent: NodeId, names: &[u16], entries: &[Entry]) -> NodeId {
+    pub fn add_children(&mut self, parent: NodeId, names: &[Unit], entries: &[Entry]) -> NodeId {
         let first = u32::try_from(self.nodes.len()).expect("too many files");
-        let name_base = u32::try_from(self.names.len()).expect("file names exceed 8 GB");
+        let name_base = u32::try_from(self.names.len()).expect("too many file names");
         self.names.extend_from_slice(names);
         self.nodes.extend(entries.iter().map(|e| Node {
             parent,
@@ -154,7 +153,7 @@ impl Tree {
         &self.nodes[id as usize]
     }
 
-    pub fn name_units(&self, id: NodeId) -> &[u16] {
+    pub fn name_units(&self, id: NodeId) -> &[Unit] {
         let n = self.node(id);
         &self.names[n.name_off as usize..n.name_off as usize + n.name_len as usize]
     }
@@ -163,7 +162,7 @@ impl Tree {
         if id == ROOT {
             return self.base.display().to_string();
         }
-        String::from_utf16_lossy(self.name_units(id))
+        sys::lossy(self.name_units(id))
     }
 
     /// Exact path, preserving names that are not valid Unicode.
@@ -176,7 +175,7 @@ impl Tree {
         }
         let mut path = self.base.clone();
         for &n in chain.iter().rev() {
-            path.push(OsString::from_wide(self.name_units(n)));
+            path.push(sys::from_units(self.name_units(n)));
         }
         path
     }
@@ -212,21 +211,24 @@ impl Tree {
         !self.node(id).has(DELETED)
     }
 
-    /// Find an item by its full path. Letter case only matters where names differ by nothing else.
+    /// Find an item by its full path. On Windows, letter case only matters where names differ
+    /// by nothing else.
     pub fn lookup(&self, path: &Path) -> Option<NodeId> {
         let mut parts = path.components();
         for b in self.base.components() {
-            if !parts.next()?.as_os_str().eq_ignore_ascii_case(b.as_os_str()) {
+            let (part, b) = (parts.next()?.as_os_str(), b.as_os_str());
+            if part != b && !(CASE_BLIND && part.eq_ignore_ascii_case(b)) {
                 return None;
             }
         }
         let mut at = ROOT;
         for part in parts {
             let Component::Normal(name) = part else { return None };
-            let units: Vec<u16> = name.encode_wide().collect();
+            let units = sys::units(name);
             at = match self.children(at).find(|&c| self.name_units(c) == units) {
                 Some(c) => c,
-                None => self.find_child(at, &name.to_string_lossy())?,
+                None if CASE_BLIND => self.find_child(at, &name.to_string_lossy())?,
+                None => return None,
             };
         }
         Some(at)
@@ -300,7 +302,7 @@ impl Tree {
     /// Node ids may change; use paths to hold on to items across this call.
     pub fn apply_listing(&mut self, dir: NodeId, listing: &Listing) -> Applied {
         let mut out = Applied::default();
-        let mut incoming: HashMap<&[u16], usize> =
+        let mut incoming: HashMap<&[Unit], usize> =
             listing.entries.iter().enumerate().map(|(i, e)| (&listing.names[e.name.clone()], i)).collect();
         let (mut size, mut logical, mut files) = (0i64, 0i64, 0i64);
         let mut free = Vec::new();
@@ -366,7 +368,7 @@ impl Tree {
                 parent: dir,
                 first_child: 0,
                 child_count: 0,
-                name_off: u32::try_from(self.names.len()).expect("file names exceed 8 GB"),
+                name_off: u32::try_from(self.names.len()).expect("too many file names"),
                 name_len: name.len() as u16,
                 flags: e.flags,
                 attributes: e.attributes,
@@ -618,6 +620,7 @@ impl Tree {
 #[cfg(test)]
 pub mod tests {
     use super::*;
+    use crate::sys::test_path;
 
     /// Entries are (name, is_dir, bytes, file id).
     pub fn add(t: &mut Tree, parent: NodeId, items: &[(&str, bool, u64, u64)]) -> NodeId {
@@ -626,7 +629,7 @@ pub mod tests {
             .iter()
             .map(|&(name, dir, size, file_id)| {
                 let start = names.len();
-                names.extend(name.encode_utf16());
+                names.extend(sys::units(name.as_ref()));
                 Entry {
                     name: start..names.len(),
                     flags: if dir { DIR } else { 0 },
@@ -642,7 +645,7 @@ pub mod tests {
     }
 
     fn sample() -> (Tree, NodeId) {
-        let mut t = Tree::new(Path::new(r"C:\"), true);
+        let mut t = Tree::new(&test_path(r"C:\"), true);
         let first = add(&mut t, ROOT, &[("small.txt", false, 10, 1), ("sub", true, 0, 2), ("big.bin", false, 500, 3)]);
         add(&mut t, first + 1, &[("a", false, 100, 4), ("b", false, 200, 5)]);
         t.finalize();
@@ -656,12 +659,12 @@ pub mod tests {
         assert_eq!(t.node(ROOT).files, 4);
         let names: Vec<_> = t.children(ROOT).map(|c| t.name(c)).collect();
         assert_eq!(names, ["big.bin", "sub", "small.txt"]);
-        assert_eq!(t.path(t.find_child(first + 1, "B").unwrap()), Path::new(r"C:\sub\b"));
+        assert_eq!(t.path(t.find_child(first + 1, "B").unwrap()), test_path(r"C:\sub\b"));
     }
 
     #[test]
     fn hard_links_count_once() {
-        let mut t = Tree::new(Path::new(r"C:\"), true);
+        let mut t = Tree::new(&test_path(r"C:\"), true);
         let first = add(&mut t, ROOT, &[("sub", true, 0, 1), ("x", false, 100, 9)]);
         add(&mut t, first, &[("x2", false, 100, 9), ("y", false, 5, 8)]);
         t.finalize();
@@ -685,7 +688,7 @@ pub mod tests {
         assert!(!t.is_live(first + 2));
 
         let old_child = t.node(first + 1).first_child;
-        let mut sub = Tree::new(Path::new(r"C:\sub"), true);
+        let mut sub = Tree::new(&test_path(r"C:\sub"), true);
         let s = add(&mut sub, ROOT, &[("deep", true, 0, 20), ("c", false, 7, 21)]);
         add(&mut sub, s, &[("d", false, 30, 22)]);
         t.graft(first + 1, sub);
@@ -694,9 +697,9 @@ pub mod tests {
         let deep = t.find_child(first + 1, "deep").unwrap();
         let d = t.find_child(deep, "d").unwrap();
         assert!(t.is_live(d));
-        assert_eq!(t.path(d), Path::new(r"C:\sub\deep\d"));
+        assert_eq!(t.path(d), test_path(r"C:\sub\deep\d"));
 
-        t.graft(first + 1, Tree::new(Path::new(r"C:\sub"), true));
+        t.graft(first + 1, Tree::new(&test_path(r"C:\sub"), true));
         assert_eq!(t.node(ROOT).size, 10);
         assert_eq!(t.children(first + 1).count(), 0);
     }
@@ -705,7 +708,7 @@ pub mod tests {
         let mut l = Listing::default();
         for &(name, dir, size, file_id) in items {
             let start = l.names.len();
-            l.names.extend(name.encode_utf16());
+            l.names.extend(sys::units(name.as_ref()));
             l.entries.push(Entry {
                 name: start..l.names.len(),
                 flags: if dir { DIR } else { 0 },
@@ -744,9 +747,10 @@ pub mod tests {
         assert_eq!(a.moved, 50 + 500 + 100);
         assert_eq!(a.new_dirs.iter().map(|&d| t.name(d)).collect::<Vec<_>>(), ["newdir"]);
         assert_eq!((t.node(ROOT).size, t.node(ROOT).files), (60 + 300 + 100, 23));
-        assert!(t.lookup(Path::new(r"c:\SUB\b")).is_some_and(|b| t.node(b).size == 200));
-        assert!(t.lookup(Path::new(r"C:\big.bin")).is_none());
-        assert!(t.lookup(Path::new(r"D:\sub")).is_none());
+        assert!(t.lookup(&test_path(r"C:\sub\b")).is_some_and(|b| t.node(b).size == 200));
+        assert_eq!(t.lookup(&test_path(r"c:\SUB\b")).is_some(), CASE_BLIND);
+        assert!(t.lookup(&test_path(r"C:\big.bin")).is_none());
+        assert!(t.lookup(&test_path(r"D:\sub")).is_none());
 
         // A full recount must agree with the running totals, however often things change.
         for round in 0..30u64 {
@@ -762,7 +766,7 @@ pub mod tests {
     #[test]
     fn new_names_of_known_files_add_nothing() {
         const MB: u64 = 1 << 20;
-        let mut t = Tree::new(Path::new(r"C:\"), true);
+        let mut t = Tree::new(&test_path(r"C:\"), true);
         add(&mut t, ROOT, &[("a", false, 5 * MB, 9)]);
         t.finalize();
         let a = t.apply_listing(ROOT, &listing(&[("a", false, 5 * MB, 9), ("b", false, 5 * MB, 9)]));

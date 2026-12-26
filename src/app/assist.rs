@@ -13,12 +13,16 @@ fn paths(args: &Value) -> Vec<&str> {
 }
 
 fn find(tree: &Tree, path: &str) -> Result<NodeId, String> {
-    tree.lookup(&win::normalize(path.as_ref()))
+    let p = sys::normalize(path.as_ref());
+    // The folders above may be reached through a link; the item itself is never followed.
+    let real = || Some(sys::resolve(p.parent()?.to_path_buf()).join(p.file_name()?));
+    tree.lookup(&p)
+        .or_else(|| tree.lookup(&real()?))
         .ok_or_else(|| format!("{path} is not in the scanned location ({}).", tree.base.display()))
 }
 
 fn date(filetime: i64) -> Option<String> {
-    win::local_time(filetime).map(|(d, t)| format!("{d} {t}"))
+    sys::local_time(filetime).map(|(d, t)| format!("{d} {t}"))
 }
 
 fn brief(tree: &Tree, id: NodeId) -> Value {
@@ -111,7 +115,7 @@ impl App {
     }
 
     fn describe(&self) -> Value {
-        let drives: Vec<_> = win::local_drives()
+        let drives: Vec<_> = sys::local_drives()
             .into_iter()
             .map(|(root, s)| json!({ "path": root.display().to_string(), "free": bytes(s.free), "total": bytes(s.total) }))
             .collect();
@@ -143,7 +147,7 @@ impl App {
     }
 
     fn scan_for(&mut self, args: &Value) -> mcp::Answer {
-        let path = win::normalize(args["path"].as_str().ok_or("`path` is required.")?.as_ref());
+        let path = sys::resolve(sys::normalize(args["path"].as_str().ok_or("`path` is required.")?.as_ref()));
         let poll = args["poll"] == json!(true);
         if let Some(s) = &self.scanning {
             if history::same_base(&s.path, &path) {

@@ -3,19 +3,15 @@
 use crate::protect::{Rules, Verdict};
 use crate::tree::{DUPLICATE, LINK, NodeId, Tree};
 use std::collections::HashMap;
-use std::fs::{File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use windows::Win32::Storage::FileSystem::{
-    FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS, FILE_ATTRIBUTE_RECALL_ON_OPEN,
-    FILE_FLAG_OPEN_NO_RECALL, FILE_FLAG_SEQUENTIAL_SCAN,
-};
 
 pub const MIN_SIZE: u64 = 1 << 20;
 const SAMPLE: u64 = 64 * 1024;
 const WORKERS: usize = 4;
+/// Offline and recall attributes: reading such a file would download it.
+const ONLINE_ONLY: u32 = 0x1000 | 0x4_0000 | 0x40_0000;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Copy {
@@ -46,8 +42,6 @@ pub struct Progress {
 
 /// Files below `under` that share their size with another, largest first.
 pub fn candidates(tree: &Tree, under: NodeId) -> Vec<Group> {
-    // Reading an online-only file would download it.
-    let remote = FILE_ATTRIBUTE_OFFLINE | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS | FILE_ATTRIBUTE_RECALL_ON_OPEN;
     let mut files: Vec<(u64, NodeId)> = Vec::new();
     let mut stack = vec![under];
     while let Some(id) = stack.pop() {
@@ -58,7 +52,7 @@ pub fn candidates(tree: &Tree, under: NodeId) -> Vec<Group> {
             && n.allocated > 0
             // Another name for the same file is not a second copy.
             && !n.has(DUPLICATE | LINK)
-            && n.attributes & remote.0 == 0
+            && n.attributes & ONLINE_ONLY == 0
         {
             files.push((n.logical, id));
         }
@@ -76,7 +70,7 @@ pub fn candidates(tree: &Tree, under: NodeId) -> Vec<Group> {
 
 /// Compare contents, reporting each set of true duplicates as it is found.
 pub fn find(mut sets: Vec<Group>, rules: &Rules, progress: &Progress, report: impl Fn(Group) + Sync) {
-    // Files that may not be deleted anyway only add noise, and Windows is full of them.
+    // Files that may not be deleted anyway only add noise, and system folders are full of them.
     for s in &mut sets {
         s.files.retain(|f| !matches!(rules.check(&f.path, false), Verdict::Block(_)));
     }
@@ -124,15 +118,9 @@ fn split(
     same
 }
 
-fn open(f: &Copy) -> io::Result<File> {
-    use std::os::windows::ffi::OsStringExt;
-    let path = std::ffi::OsString::from_wide(&crate::win::extended(&f.path));
-    OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_NO_RECALL.0 | FILE_FLAG_SEQUENTIAL_SCAN.0).open(path)
-}
-
 /// First and last 64 KB, enough to tell most files apart.
 fn sample(f: &Copy) -> io::Result<blake3::Hash> {
-    let mut file = open(f)?;
+    let mut file = crate::sys::open_to_read(&f.path)?;
     let mut h = blake3::Hasher::new();
     let mut buf = Vec::with_capacity(SAMPLE as usize);
     file.by_ref().take(SAMPLE).read_to_end(&mut buf)?;
@@ -145,7 +133,7 @@ fn sample(f: &Copy) -> io::Result<blake3::Hash> {
 }
 
 fn whole(f: &Copy, progress: &Progress) -> io::Result<blake3::Hash> {
-    let mut file = open(f)?;
+    let mut file = crate::sys::open_to_read(&f.path)?;
     let mut h = blake3::Hasher::new();
     let mut buf = vec![0; 1 << 20];
     loop {
@@ -174,7 +162,7 @@ mod tests {
         fs::create_dir_all(dir.join("sub")).unwrap();
         let mut data = vec![7u8; 3 << 20];
         fs::write(dir.join("a.bin"), &data).unwrap();
-        fs::write(dir.join(r"sub\copy.bin"), &data).unwrap();
+        fs::write(dir.join("sub/copy.bin"), &data).unwrap();
         fs::hard_link(dir.join("a.bin"), dir.join("same-file.bin")).unwrap();
         fs::write(dir.join("small1"), b"x").unwrap();
         fs::write(dir.join("small2"), b"x").unwrap();
@@ -187,7 +175,7 @@ mod tests {
         assert_eq!(sets.len(), 1);
         assert_eq!(sets[0].files.len(), 3, "hard link counted as one file");
         let (progress, found) = (Progress::default(), Mutex::new(Vec::new()));
-        let rules = Rules::new(|_| None, vec![]);
+        let rules = Rules::for_test(None, None);
         find(sets.clone(), &rules, &progress, |g| found.lock().unwrap().push(g));
         let found = found.into_inner().unwrap();
         assert_eq!(found.len(), 1);
@@ -197,7 +185,7 @@ mod tests {
 
         // Protected files are never offered.
         let sub = dir.join("sub");
-        let guarded = Rules::new(|v| (v == "SystemRoot").then(|| sub.clone()), vec![]);
+        let guarded = Rules::for_test(Some(sub.clone()), None);
         find(sets, &guarded, &Progress::default(), |g| {
             assert!(!g.files.iter().any(|f| f.path.starts_with(&sub)));
         });

@@ -1,5 +1,6 @@
 //! Name search over the whole tree, fast enough to run on every keystroke.
 
+use crate::sys;
 use crate::tree::{DELETED, NodeId, ROOT, Tree};
 
 /// Something below this folder matches.
@@ -104,7 +105,8 @@ pub fn search(tree: &Tree, query: &str) -> Option<Found> {
                             continue;
                         }
                         name.clear();
-                        name.extend(tree.name_units(id).iter().map(|&c| fold(c)));
+                        sys::push_utf16(tree.name_units(id), &mut name);
+                        name.iter_mut().for_each(|c| *c = fold(*c));
                         if terms.iter().all(|t| matches(t, &name)) {
                             *slot = MATCH;
                             hits.push(id);
@@ -140,8 +142,8 @@ pub fn search(tree: &Tree, query: &str) -> Option<Found> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::test_path;
     use crate::tree::tests::add;
-    use std::path::Path;
 
     #[test]
     fn wildcards() {
@@ -155,7 +157,7 @@ mod tests {
 
     #[test]
     fn finds_and_sums_without_double_counting() {
-        let mut t = Tree::new(Path::new(r"C:\"), false);
+        let mut t = Tree::new(&test_path(r"C:\"), false);
         let d = add(&mut t, ROOT, &[("cache", true, 0, 0), ("other", true, 0, 0), ("x.bin", false, 5, 0)]);
         add(&mut t, d, &[("cache.db", false, 70, 0), ("y", false, 30, 0)]);
         add(&mut t, d + 1, &[("my-cache.txt", false, 9, 0)]);

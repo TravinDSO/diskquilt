@@ -119,15 +119,15 @@ impl Layout<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::sys::test_path;
     use crate::tree::{ROOT, tests::add};
-    use std::path::Path;
 
     const OPT: Options = Options { min_side: 3.0, title_height: 14.0, pixels_per_point: 1.0 };
     const AREA: Rect = Rect { min: Pos2 { x: 0.0, y: 0.0 }, max: Pos2 { x: 1000.0, y: 700.0 } };
 
     #[test]
     fn areas_match_sizes_without_overlap() {
-        let mut t = Tree::new(Path::new(r"C:\"), false);
+        let mut t = Tree::new(&test_path(r"C:\"), false);
         let names: Vec<String> = (0..40).map(|i| format!("f{i}")).collect();
         let items: Vec<_> = names.iter().enumerate().map(|(i, n)| (n.as_str(), false, (i as u64 + 1) * 1000, 0)).collect();
         add(&mut t, ROOT, &items);
@@ -150,7 +150,7 @@ mod tests {
 
     #[test]
     fn nesting_and_hit_testing() {
-        let mut t = Tree::new(Path::new(r"C:\"), false);
+        let mut t = Tree::new(&test_path(r"C:\"), false);
         let d = add(&mut t, ROOT, &[("d", true, 0, 0), ("empty", false, 0, 0)]);
         add(&mut t, d, &[("x", false, 10, 0)]);
         t.finalize();
@@ -169,7 +169,7 @@ mod tests {
 
     #[test]
     fn everything_empty_is_fine() {
-        let mut t = Tree::new(Path::new(r"C:\"), false);
+        let mut t = Tree::new(&test_path(r"C:\"), false);
         t.finalize();
         assert!(layout(&t, &children(&t, ROOT), AREA, &OPT).is_empty());
     }

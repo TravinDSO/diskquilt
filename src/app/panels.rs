@@ -95,7 +95,7 @@ pub fn signed(d: i64) -> String {
 }
 
 fn when(s: &Stamp) -> String {
-    win::local_time(s.time).map_or_else(|| "earlier".into(), |(d, t)| format!("{d} {t}"))
+    sys::local_time(s.time).map_or_else(|| "earlier".into(), |(d, t)| format!("{d} {t}"))
 }
 
 impl App {

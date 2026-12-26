@@ -1,20 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use eframe::egui;
-use diskquilt::{app::App, mcp, win};
+use diskquilt::{app::App, mcp, sys};
 
 fn main() -> eframe::Result {
     if std::env::args().nth(1).as_deref() == Some("--mcp") {
         mcp::run_stdio();
         return Ok(());
     }
-    if win::is_admin() {
-        win::enable_backup_privilege();
-    }
-    let start = std::env::args_os().nth(1).map(|a| win::normalize(&a));
+    sys::prepare();
+    let start = std::env::args_os().nth(1).map(|a| sys::normalize(&a));
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("DiskQuilt")
+            .with_app_id("diskquilt")
             .with_inner_size([1180.0, 780.0])
             .with_min_inner_size([560.0, 360.0])
             .with_icon(icon()),

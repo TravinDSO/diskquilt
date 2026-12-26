@@ -1,0 +1,91 @@
+# Tests and packages DiskQuilt on every system it supports.
+name: build
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_PROFILE_DEV_DEBUG: 0
+  MACOSX_DEPLOYMENT_TARGET: "11.0"
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: windows-latest, name: windows }
+          - { os: macos-latest, name: macos }
+          - { os: ubuntu-22.04, name: linux-x86_64 }
+          - { os: ubuntu-22.04-arm, name: linux-arm64 }
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 40
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+      - name: Rust
+        run: |
+          rustup toolchain install 1.93 --profile minimal --component clippy
+          rustup default 1.93
+      - name: Linux desktop for testing
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -yq xvfb xdotool imagemagick dbus-x11 libxkbcommon-x11-0 libgl1-mesa-dri libgl1 libegl1
+      - name: Lint
+        run: cargo clippy --locked --all-targets -- -D warnings
+      - name: Test
+        run: cargo test --locked -- --nocapture
+      # These use the real Trash, which is fine on a machine that is thrown away.
+      - name: Test the Trash
+        if: runner.os != 'Windows'
+        run: DISKQUILT_MAY_EMPTY_TRASH=1 cargo test --locked --lib -- --ignored --test-threads 1 --nocapture
+
+      - name: Package for Windows
+        if: runner.os == 'Windows'
+        run: |
+          RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release
+          mkdir -p out && cp target/release/diskquilt.exe out/
+      - name: Package for macOS
+        if: runner.os == 'macOS'
+        run: packaging/macos.sh out
+      - name: Package for Linux
+        if: runner.os == 'Linux'
+        run: packaging/linux.sh out "diskquilt-${{ matrix.name }}"
+
+      - name: Use the real window
+        if: runner.os == 'macOS'
+        run: |
+          python3 -m venv venv && venv/bin/pip install -q pillow
+          brew install -q cliclick
+          venv/bin/python packaging/smoke.py out/DiskQuilt.app/Contents/MacOS/diskquilt shots
+      - name: Use the real window
+        if: runner.os == 'Linux'
+        run: |
+          pip3 install -q --user pillow
+          tar -xzf out/*.tar.gz -C "$RUNNER_TEMP"
+          dbus-run-session xvfb-run -a -s "-screen 0 1280x860x24" \
+            python3 packaging/smoke.py "$RUNNER_TEMP/diskquilt-${{ matrix.name }}/diskquilt" shots
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.name }}
+          path: |
+            out/*.exe
+            out/*.zip
+            out/*.tar.gz
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        if: always() && runner.os != 'Windows'
+        with:
+          name: shots-${{ matrix.name }}
+          path: shots
