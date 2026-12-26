@@ -16,15 +16,18 @@ env:
 
 jobs:
   build:
+    # Testing and packaging don't depend on each other, so they run side by side.
     strategy:
       fail-fast: false
       matrix:
+        name: [windows, macos, linux-x86_64, linux-arm64]
+        part: [test, package]
         include:
-          - { os: windows-latest, name: windows }
-          - { os: macos-latest, name: macos }
-          - { os: ubuntu-22.04, name: linux-x86_64 }
-          - { os: ubuntu-22.04-arm, name: linux-arm64 }
-    name: ${{ matrix.name }}
+          - { name: windows, os: windows-latest }
+          - { name: macos, os: macos-latest }
+          - { name: linux-x86_64, os: ubuntu-22.04 }
+          - { name: linux-arm64, os: ubuntu-22.04-arm }
+    name: ${{ matrix.part }} ${{ matrix.name }}
     runs-on: ${{ matrix.os }}
     timeout-minutes: 40
     defaults:
@@ -36,40 +39,49 @@ jobs:
         run: |
           rustup toolchain install 1.93 --profile minimal --component clippy
           rustup default 1.93
+      - uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            target
+          key: ${{ matrix.name }}-${{ matrix.part }}-${{ hashFiles('Cargo.lock') }}-${{ github.sha }}
+          restore-keys: ${{ matrix.name }}-${{ matrix.part }}-${{ hashFiles('Cargo.lock') }}-
       - name: Linux desktop for testing
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.part == 'package'
         run: |
           sudo apt-get update -q
           sudo apt-get install -yq xvfb xdotool imagemagick dbus-x11 libxkbcommon-x11-0 libgl1-mesa-dri libgl1 libegl1
       - name: Lint
+        if: matrix.part == 'test'
         run: cargo clippy --locked --all-targets -- -D warnings
       - name: Test
+        if: matrix.part == 'test'
         run: cargo test --locked -- --nocapture
       # These use the real Trash, which is fine on a machine that is thrown away.
       - name: Test the Trash
-        if: runner.os != 'Windows'
+        if: runner.os != 'Windows' && matrix.part == 'test'
         run: DISKQUILT_MAY_EMPTY_TRASH=1 cargo test --locked --lib -- --ignored --test-threads 1 --nocapture
 
       - name: Package for Windows
-        if: runner.os == 'Windows'
+        if: runner.os == 'Windows' && matrix.part == 'package'
         run: |
           RUSTFLAGS="-C target-feature=+crt-static" cargo build --locked --release
           mkdir -p out && cp target/release/diskquilt.exe out/
       - name: Package for macOS
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.part == 'package'
         run: packaging/macos.sh out
       - name: Package for Linux
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.part == 'package'
         run: packaging/linux.sh out "diskquilt-${{ matrix.name }}"
 
       - name: Use the real window
-        if: runner.os == 'macOS'
+        if: runner.os == 'macOS' && matrix.part == 'package'
         run: |
           python3 -m venv venv && venv/bin/pip install -q pillow
           brew install -q cliclick
           venv/bin/python packaging/smoke.py out/DiskQuilt.app/Contents/MacOS/diskquilt shots
       - name: Use the real window
-        if: runner.os == 'Linux'
+        if: runner.os == 'Linux' && matrix.part == 'package'
         run: |
           pip3 install -q --user pillow
           tar -xzf out/*.tar.gz -C "$RUNNER_TEMP"
@@ -77,6 +89,7 @@ jobs:
             python3 packaging/smoke.py "$RUNNER_TEMP/diskquilt-${{ matrix.name }}/diskquilt" shots
 
       - uses: actions/upload-artifact@v4
+        if: matrix.part == 'package'
         with:
           name: ${{ matrix.name }}
           path: |
@@ -85,7 +98,7 @@ jobs:
             out/*.tar.gz
           if-no-files-found: error
       - uses: actions/upload-artifact@v4
-        if: always() && runner.os != 'Windows'
+        if: always() && runner.os != 'Windows' && matrix.part == 'package'
         with:
           name: shots-${{ matrix.name }}
           path: shots
